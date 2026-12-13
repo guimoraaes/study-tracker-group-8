@@ -40,6 +40,9 @@ const allowedNewsHosts = new Set([
 const allowedResourceHosts = new Set(
   stages.flatMap(stage => stage[5].map(topic => new URL(topic[2]).hostname))
 );
+let cloudStamp = null, cloudReady = false, cloudState = 'local';
+let hasUnsavedChanges = false, editVersion = 0, accountEpoch = 0;
+let saveChain = Promise.resolve(), loadTask = null;
 function safeOfficialUrl(raw, allowedHosts) {
   if (typeof raw !== 'string' || raw.length > 2048) throw new Error('Invalid URL.');
   const url = new URL(raw);
@@ -71,6 +74,7 @@ function renderGrid() {
   grid.replaceChildren(...stages.map((stage, i) => {
     const card = makeElement('button', `stage ${stage[3]}`);
     card.dataset.i = String(i);
+    card.disabled = Boolean(currentUser && !cloudReady);
     card.setAttribute('aria-label', `Open ${stage[1]}`);
     card.append(
       makeElement('span', 'stage-num', `${stage[0]} · STUDY AREA`),
@@ -87,8 +91,26 @@ function renderGrid() {
     return card;
   }));
 }
-function update(){const total=stages.length*4,count=Object.keys(done).filter(k=>done[k]).length,p=Math.round(count/total*100);$('#percent').textContent=p+'%';$('#ring').style.setProperty('--p',p);$('#progressText').textContent=`${count} of ${total} topics complete`;$('#bar').style.width=p+'%';localStorage.setItem(key,JSON.stringify(done));renderGrid();queueCloudSave()}
+function update(markDirty = true) {
+  const total = stages.length * 4;
+  const count = Object.keys(done).filter(key => done[key]).length;
+  const percent = Math.round(count / total * 100);
+  $('#percent').textContent = percent + '%';
+  $('#ring').style.setProperty('--p', percent);
+  $('#progressText').textContent = `${count} of ${total} topics complete`;
+  $('#bar').style.width = percent + '%';
+  if (markDirty) {
+    hasUnsavedChanges = true;
+    editVersion++;
+    if (currentUser && cloudReady && cloudState !== 'conflict') cloudState = 'pending';
+  }
+  localStorage.setItem(key, JSON.stringify(done));
+  renderGrid();
+  setSyncState();
+  if (markDirty) queueCloudSave();
+}
 function openStage(i) {
+  if (currentUser && !cloudReady) return;
   const stage = stages[i];
   $('#modalNumber').textContent = `${stage[0]} · STUDY AREA`;
   $('#modalTitle').textContent = stage[1];
@@ -204,8 +226,19 @@ function mountSyncUI() {
       'No email link is required. Your study progress remains private to your account.'));
   backdrop.append(card);
   document.body.append(backdrop);
-  sync.onclick = () => {
-    if (currentUser) { toast('Your progress is syncing across your signed-in devices.'); return; }
+  sync.onclick = async () => {
+    if (currentUser) {
+      if (cloudState === 'conflict') {
+        if (confirm('Discard this page’s unsaved changes and load the saved cloud version?')) {
+          await loadCloud(true);
+        }
+      } else if (cloudReady && hasUnsavedChanges) {
+        await saveCloud().catch(() => {});
+      } else {
+        await loadCloud();
+      }
+      return;
+    }
     backdrop.classList.add('show');
     username.focus();
   };
@@ -216,11 +249,122 @@ function mountSyncUI() {
   password.onkeydown = event => { if (event.key === 'Enter') submitCredentials('signin'); };
 }
 function mountLogoutUI(){const button=document.createElement('button');button.id='logout';button.className='sync';button.textContent='Log out';button.hidden=true;$('#reset').before(button);button.onclick=logout}
-function setSyncState(){const b=$('#sync');$('#logout').hidden=!currentUser;if(currentUser){b.textContent='Synced ✓';b.classList.add('connected');$('#syncText').textContent='Synced securely across your devices';return}b.textContent='Sync progress';b.classList.remove('connected');$('#syncText').textContent='Saved on this browser'}
+function setSyncState() {
+  const button = $('#sync');
+  $('#logout').hidden = !currentUser;
+  button.classList.toggle('connected', Boolean(currentUser && cloudState === 'saved'));
+  if (!currentUser) {
+    button.textContent = 'Sync progress';
+    $('#syncText').textContent = 'Saved on this browser';
+    return;
+  }
+  const labels = {
+    loading: ['Loading…', 'Loading saved progress'],
+    pending: ['Save pending', 'Changes are waiting to save'],
+    saving: ['Saving…', 'Saving progress'],
+    saved: ['Saved ✓', 'Cloud save confirmed'],
+    conflict: ['Reload progress', 'Another session saved changes; reload required'],
+    error: ['Retry sync', 'Could not sync; local progress retained']
+  };
+  const [title, message] = labels[cloudState] || labels.error;
+  button.textContent = title;
+  $('#syncText').textContent = message;
+}
 async function logout(){const button=$('#logout');button.disabled=true;clearTimeout(saveTimer);try{await saveCloud();const {error}=await supabaseClient.auth.signOut({scope:'local'});if(error)throw error;currentUser=null;done={};localStorage.removeItem('tradeComplianceDashboard.v3');$('#password').value='';$('#authStatus').textContent='';setSyncState();update();toast('Logged out on this device. Your saved cloud progress remains in your account.')}catch(error){console.warn(error);toast('Could not log out. Please try again.')}finally{button.disabled=false}}
-function queueCloudSave(){if(!currentUser)return;clearTimeout(saveTimer);saveTimer=setTimeout(saveCloud,600)}
-async function saveCloud(){if(!currentUser)return;const {error}=await supabaseClient.from('study_progress').upsert({user_id:currentUser.id,completed:JSON.stringify(done),updated_at:new Date().toISOString()});if(error){console.warn(error);toast('Could not sync yet — your progress is safe locally.')}}
-async function loadCloud(){const {data:{user}}=await supabaseClient.auth.getUser();currentUser=user;setSyncState();if(!user)return;const {data,error}=await supabaseClient.from('study_progress').select('completed').eq('user_id',user.id).maybeSingle();if(error){console.warn(error);toast('Sync needs to be finished in Supabase.');return}if(data?.completed){try{const cloud=typeof data.completed==='string'?JSON.parse(data.completed):data.completed;done={...done,...cloud};localStorage.setItem(key,JSON.stringify(done));renderGrid();update()}catch(e){console.warn(e)}}else saveCloud();toast('Your progress is now synced.')}
+function queueCloudSave() {
+  clearTimeout(saveTimer);
+  if (!currentUser || !cloudReady || cloudState === 'conflict') return;
+  saveTimer = setTimeout(() => saveCloud().catch(() => {}), 600);
+}
+function saveCloud() {
+  const userId = currentUser?.id, epoch = accountEpoch;
+  const task = saveChain.then(async () => {
+    if (!userId || epoch !== accountEpoch || userId !== currentUser?.id) return false;
+    if (!hasUnsavedChanges) return true;
+    if (!cloudReady || cloudState === 'conflict') throw new Error('Reload required.');
+    const snapshot = JSON.stringify(done), version = editVersion;
+    const expectedStamp = cloudStamp;
+    const nextStamp = new Date(Math.max(Date.now(),
+      expectedStamp ? Date.parse(expectedStamp) + 1 : 0)).toISOString();
+    cloudState = 'saving';
+    setSyncState();
+    try {
+      const payload = {completed: snapshot, updated_at: nextStamp};
+      // The check and update run in ONE database request, not two separate checks.
+      const result = expectedStamp
+        ? await supabaseClient.from('study_progress').update(payload)
+            .eq('user_id', userId).eq('updated_at', expectedStamp)
+            .select('updated_at').maybeSingle()
+        : await supabaseClient.from('study_progress')
+            .insert({user_id: userId, ...payload}).select('updated_at').single();
+      if (epoch !== accountEpoch || userId !== currentUser?.id) return false;
+      if (result.error?.code === '23505' || (!result.error && !result.data)) {
+        cloudState = 'conflict';
+        throw new Error('Concurrent save.');
+      }
+      if (result.error || !result.data?.updated_at) throw new Error('Save failed.');
+      cloudStamp = result.data.updated_at;
+      hasUnsavedChanges = version !== editVersion;
+      cloudState = hasUnsavedChanges ? 'pending' : 'saved';
+      setSyncState();
+      return true;
+    } catch (error) {
+      if (epoch === accountEpoch && userId === currentUser?.id) {
+        if (cloudState !== 'conflict') cloudState = 'error';
+        setSyncState();
+        toast(cloudState === 'conflict'
+          ? 'Another session saved changes. Use Reload progress before saving again.'
+          : 'Could not save. Local progress is retained; use Retry sync.');
+      }
+      throw error;
+    }
+  });
+  saveChain = task.catch(() => {});
+  return task;
+}
+function loadCloud(discardLocal = false) {
+  if (loadTask) return loadTask;
+  const epoch = ++accountEpoch;
+  clearTimeout(saveTimer);
+  cloudReady = false;
+  cloudState = 'loading';
+  close();
+  const task = (async () => {
+    try {
+      const {data: {user}, error: authError} = await supabaseClient.auth.getUser();
+      if (epoch !== accountEpoch) return;
+      if (authError) throw new Error('Could not verify account.');
+      currentUser = user;
+      setSyncState();
+      if (!user) { cloudState = 'local'; update(false); return; }
+      renderGrid();
+      const {data, error} = await supabaseClient.from('study_progress')
+        .select('completed,updated_at').eq('user_id', user.id).maybeSingle();
+      if (epoch !== accountEpoch || currentUser?.id !== user.id) return;
+      if (error) throw new Error('Load failed.');
+      const remote = data?.completed
+        ? (typeof data.completed === 'string' ? JSON.parse(data.completed) : data.completed) : {};
+      const stamp = data?.updated_at || null;
+      if (data && (!stamp || !Number.isFinite(Date.parse(stamp)))) throw new Error('Invalid timestamp.');
+      done = discardLocal ? remote : {...done, ...remote};
+      cloudStamp = stamp;
+      cloudReady = true;
+      hasUnsavedChanges = false;
+      cloudState = 'saved';
+      // Loading must not trigger an automatic write of a possibly stale snapshot.
+      update(false);
+    } catch {
+      if (epoch !== accountEpoch) return;
+      cloudReady = false;
+      cloudState = 'error';
+      setSyncState();
+      toast('Could not load progress. Your local checklist is retained; use Retry sync.');
+    }
+  })();
+  loadTask = task;
+  task.finally(() => { if (loadTask === task) loadTask = null; });
+  return task;
+}
 function credentials(mode) {
   const username = $('#username').value.trim().toLowerCase();
   const password = $('#password').value;
@@ -276,5 +420,5 @@ async function submitCredentials(mode) {
   $('#authBackdrop').classList.remove('show');
   await loadCloud();
 }
-supabaseClient.auth.onAuthStateChange((_event,session)=>{if(session?.user&&!currentUser)setTimeout(loadCloud,0);if(_event==='SIGNED_OUT'){currentUser=null;setSyncState()}});mountSyncUI();mountLogoutUI();renderGrid();update();renderNews();refreshNews();loadCloud();
+supabaseClient.auth.onAuthStateChange((_event,session)=>{if(session?.user&&!currentUser)setTimeout(loadCloud,0);if(_event==='SIGNED_OUT'){++accountEpoch;clearTimeout(saveTimer);currentUser=null;cloudReady=false;cloudStamp=null;hasUnsavedChanges=false;setSyncState()}});mountSyncUI();mountLogoutUI();renderGrid();update(false);renderNews();refreshNews();loadCloud();
 </script></body></html>
