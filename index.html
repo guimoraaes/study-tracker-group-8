@@ -45,9 +45,27 @@ async function logout(){const button=$('#logout');button.disabled=true;clearTime
 function queueCloudSave(){if(!currentUser)return;clearTimeout(saveTimer);saveTimer=setTimeout(saveCloud,600)}
 async function saveCloud(){if(!currentUser)return;const {error}=await supabaseClient.from('study_progress').upsert({user_id:currentUser.id,completed:JSON.stringify(done),updated_at:new Date().toISOString()});if(error){console.warn(error);toast('Could not sync yet — your progress is safe locally.')}}
 async function loadCloud(){const {data:{user}}=await supabaseClient.auth.getUser();currentUser=user;setSyncState();if(!user)return;const {data,error}=await supabaseClient.from('study_progress').select('completed').eq('user_id',user.id).maybeSingle();if(error){console.warn(error);toast('Sync needs to be finished in Supabase.');return}if(data?.completed){try{const cloud=typeof data.completed==='string'?JSON.parse(data.completed):data.completed;done={...done,...cloud};localStorage.setItem(key,JSON.stringify(done));renderGrid();update()}catch(e){console.warn(e)}}else saveCloud();toast('Your progress is now synced.')}
-function credentials(){const username=$('#username').value.trim().toLowerCase(),password=$('#password').value;if(!/^[a-z0-9][a-z0-9_.-]{2,23}$/.test(username)){$('#authStatus').textContent='Use 3–24 letters, numbers, dots, hyphens, or underscores.';return}if(password.length<8){$('#authStatus').textContent='Your password needs at least 8 characters.';return}return{username,password,email:`${username}@tradecompliance.app`}}
+function credentials(mode) {
+  const username = $('#username').value.trim().toLowerCase();
+  const password = $('#password').value;
+  if (!/^[a-z0-9][a-z0-9_.-]{2,23}$/.test(username)) {
+    $('#authStatus').textContent = 'Use 3–24 letters, numbers, dots, hyphens, or underscores.';
+    return;
+  }
+  if (!password) {
+    $('#authStatus').textContent = 'Enter your password.';
+    return;
+  }
+  if (mode === 'signup' &&
+      !(password.length >= 8 && /[a-z]/.test(password) && /[A-Z]/.test(password) &&
+        /[0-9]/.test(password) && /[^A-Za-z0-9\s]/.test(password))) {
+    $('#authStatus').textContent = 'Use at least 8 characters with uppercase, lowercase, a number and a symbol.';
+    return;
+  }
+  return {username, password, email: `${username}@tradecompliance.app`};
+}
 async function submitCredentials(mode) {
-  const details = credentials();
+  const details = credentials(mode);
   if (!details) return;
   const signIn = $('#authSignIn'), create = $('#authCreate');
   const failureMessage = mode === 'signin'
