@@ -32,6 +32,34 @@ const fallback=[
 ];
 const key='tradeComplianceDashboard.v4';const supabaseUrl='https://cfnaakouyalhuqsytele.supabase.co';const supabaseKey='sb_publishable_iYEQfvEJ1MF1meKqPNTXMg_N8Om7UjS';const supabaseClient=window.supabase.createClient(supabaseUrl,supabaseKey);let done=JSON.parse(localStorage.getItem(key)||localStorage.getItem('tradeComplianceDashboard.v3')||'{}'),currentUser=null,saveTimer;const $=s=>document.querySelector(s);const grid=$('#grid'),modal=$('#modalBackdrop');
 
+
+const allowedNewsHosts = new Set([
+  'www.cbsa-asfc.gc.ca', 'international.canada.ca', 'www.canada.ca'
+]);
+// Only bundled roadmap URLs determine resource hosts; fetched content cannot extend this set.
+const allowedResourceHosts = new Set(
+  stages.flatMap(stage => stage[5].map(topic => new URL(topic[2]).hostname))
+);
+function safeOfficialUrl(raw, allowedHosts) {
+  if (typeof raw !== 'string' || raw.length > 2048) throw new Error('Invalid URL.');
+  const url = new URL(raw);
+  if (url.protocol !== 'https:' || !allowedHosts.has(url.hostname) ||
+      url.username || url.password || (url.port && url.port !== '443')) {
+    throw new Error('Unapproved URL.');
+  }
+  return url.href;
+}
+function filterSafeNews(items) {
+  if (!Array.isArray(items)) return [];
+  return items.slice(0, 10).flatMap(item => {
+    try {
+      if (!item || typeof item.title !== 'string' || typeof item.source !== 'string' ||
+          typeof item.date !== 'string') return [];
+      return [{...item, url: safeOfficialUrl(item.url, allowedNewsHosts)}];
+    } catch { return []; }
+  });
+}
+
 function makeElement(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -78,7 +106,12 @@ function openStage(i) {
     const copy = makeElement('span');
     copy.append(makeElement('strong', '', topic[0]), makeElement('small', '', topic[1]));
     const resource = makeElement('a', 'resource', 'Official source ↗');
-    resource.href = topic[2];
+    try {
+      resource.href = safeOfficialUrl(topic[2], allowedResourceHosts);
+    } catch {
+      label.append(input, copy, makeElement('span', 'resource', 'Resource unavailable'));
+      return label;
+    }
     resource.target = '_blank';
     resource.rel = 'noopener noreferrer';
     label.append(input, copy, resource);
@@ -91,6 +124,8 @@ function openStage(i) {
 function close(){modal.classList.remove('show');modal.setAttribute('aria-hidden','true')}$('#close').onclick=close;modal.onclick=e=>{if(e.target===modal)close()};document.onkeydown=e=>{if(e.key==='Escape')close()};$('#reset').onclick=()=>{if(confirm('Clear all saved checklist progress on this browser?')){done={};update();toast('Progress reset.')}};
 let news = fallback, newsIndex = 0, timer;
 function renderNews() {
+  const safeItems = filterSafeNews(news);
+  news = safeItems.length ? safeItems : filterSafeNews(fallback);
   $('#newsTrack').replaceChildren(...news.map(item => {
     const story = makeElement('article', 'story');
     const link = makeElement('a', '', item.title + ' ↗');
